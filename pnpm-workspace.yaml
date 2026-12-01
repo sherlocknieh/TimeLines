@@ -1,5 +1,0 @@
-allowBuilds:
-  '@scarf/scarf': true
-  esbuild: true
-patchedDependencies:
-  blume@1.7.3: patches/blume@1.7.3.patch

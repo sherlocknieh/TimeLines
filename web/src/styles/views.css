@@ -214,16 +214,8 @@ body {
   white-space: nowrap;
 }
 .brand span { color: var(--gold); }
-.app-nav__docs {
-  margin-left: auto;
-  color: var(--ink-2);
-  font-size: 0.82rem;
-  text-decoration: none;
-}
-.app-nav__docs:hover { color: var(--ink); }
-
 /* ---------- 主题切换 ---------- */
-.theme { position: relative; display: flex; }
+.theme { position: relative; display: flex; margin-left: auto; }
 .theme__toggle {
   width: 28px;
   height: 28px;
@@ -626,13 +618,44 @@ body {
 /* 区间时间线：轴线就是那段区间本身，画得比普通子轴更实 */
 .lane-group.is-interval .axis__spine { opacity: 0.85; }
 
-/* 父轴与子轴之间的横向连接，标出包含关系 */
+/* 父轴与子轴之间的横向连接，起点圆点与事件标签共用同一种样式 */
 .axis__branch {
   stroke: var(--lane);
-  stroke-opacity: 0.35;
+  stroke-opacity: 0.3;
   stroke-width: 1;
-  stroke-dasharray: 3 3;
+  stroke-linecap: round;
 }
+.axis__joint { pointer-events: none; }
+
+/* 轴起点的折叠圆点：点一下收起或展开这条轴及其子事件 */
+.axis__fold {
+  position: absolute;
+  z-index: 7;
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  padding: 0;
+  border: 1.5px solid var(--lane);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--lane);
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 0 3px rgb(var(--surface-rgb) / 0.95);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+.axis__fold::after {
+  content: "−";
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+}
+.axis__fold.is-folded::after { content: "+"; }
+.axis__fold:hover { background: rgb(var(--gold-rgb) / 0.14); }
+.axis__fold:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 
 /* 抓取中的手型覆盖所有可拖区域，包括标题气泡 */
 .axis.is-dragging,

@@ -9,7 +9,6 @@ const showToTop = ref(false);
 const navEl = ref<HTMLElement | null>(null);
 const themeOpen = ref(false);
 const themeWrap = ref<HTMLElement | null>(null);
-const docsUrl = `${import.meta.env.BASE_URL}docs/`;
 
 /** 点选主题后收起面板，让配色变化立刻可见 */
 function pickTheme(id: (typeof THEMES)[number]["id"]) {
@@ -81,7 +80,6 @@ onBeforeUnmount(() => {
   <header ref="navEl" class="app-nav">
     <div class="app-nav__inner">
       <RouterLink class="brand" to="/">Time<span>Lines</span></RouterLink>
-      <a class="app-nav__docs" :href="docsUrl">文档</a>
       <div ref="themeWrap" class="theme">
         <button
           class="theme__toggle"

@@ -5,12 +5,14 @@ import { defineConfig } from "vite";
 
 export default defineConfig({
   root: fileURLToPath(new URL(".", import.meta.url)),
-  // 与 blume.config.ts 的 deployment.base 保持一致：站点发布在仓库 Pages 项目路径下
+  // 站点发布在仓库 Pages 项目路径下
   base: "/TimeLines/",
   plugins: [vue()],
+  server: { port: 4321 },
+  preview: { port: 4321 },
   build: {
-    // 输出到 _build/，最终由 .dev/build.mjs 合入站点产物 _dist/
-    outDir: fileURLToPath(new URL("../_build", import.meta.url)),
+    // 直接输出到部署产物 _dist/
+    outDir: fileURLToPath(new URL("../_dist", import.meta.url)),
     emptyOutDir: true,
     assetsDir: "assets",
   },

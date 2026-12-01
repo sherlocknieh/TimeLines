@@ -10,17 +10,18 @@ import {
 } from "vue";
 
 import {
+  AXES as LANES,
+  AXIS_IDS as LANE_IDS,
+  axisColor as laneColor,
+  axisLabel as laneLabel,
+  axisParent as laneParent,
+  axisParents as laneParents,
   clamp,
-  LANE_IDS,
-  LANES,
-  laneColor,
-  laneLabel,
-  laneParent,
-  type TimelineEvent,
+  POINT_EVENTS,
 } from "../lib/dataset";
 import { pickVisible } from "../lib/timeline";
 
-/** 时间线 id 就是文件夹路径，如「美国/原住民」 */
+/** 视图里的 lane 指一条轴线轨道，由占轴的事件节点派生 */
 type LaneId = string;
 
 const DAY_MS = 86_400_000;
@@ -67,16 +68,52 @@ interface Stamp {
   precision: Precision;
 }
 
-/** 解析 YYYY / YYYY-MM / YYYY-MM-DD，保留书写粒度以决定展示精度 */
-function parseStamp(text: string): Stamp {
-  const [year, month, day] = text.split("-").map(Number);
-  if (month === undefined) {
-    return { day: utcDay(year, 7, 1), year, precision: "year" };
+interface DateParts {
+  year: number;
+  month?: number;
+  day?: number;
+}
+
+/**
+ * 解析 YYYY / YYYY-MM / YYYY-MM-DD，保留书写粒度。
+ * 年份允许前导负号表示公元前，因此不能用 "-" 直接切分。
+ */
+function parseDate(text: string): DateParts | null {
+  const match = /^(-?\d{1,6})(?:-(\d{1,2}))?(?:-(\d{1,2}))?$/.exec(
+    text.trim(),
+  );
+  if (!match) return null;
+  return {
+    year: Number(match[1]),
+    month:
+      match[2] === undefined ? undefined : clamp(Number(match[2]), 1, 12),
+    day: match[3] === undefined ? undefined : clamp(Number(match[3]), 1, 31),
+  };
+}
+
+/** 事件定位：只写年份时按该年 7 月 1 日放在轴上，展示仍只用年份 */
+function parseStamp(text: string): Stamp | null {
+  const parts = parseDate(text);
+  if (!parts) return null;
+  if (parts.month === undefined) {
+    return {
+      day: utcDay(parts.year, 7, 1),
+      year: parts.year,
+      precision: "year",
+    };
   }
-  if (day === undefined) {
-    return { day: utcDay(year, month, 1), year, precision: "month" };
+  if (parts.day === undefined) {
+    return {
+      day: utcDay(parts.year, parts.month, 1),
+      year: parts.year,
+      precision: "month",
+    };
   }
-  return { day: utcDay(year, month, day), year, precision: "day" };
+  return {
+    day: utcDay(parts.year, parts.month, parts.day),
+    year: parts.year,
+    precision: "day",
+  };
 }
 
 /** 按书写粒度输出日期：只写年份就不补月份与日，避免制造虚假精度 */
@@ -91,29 +128,64 @@ function stampText(stamp: Stamp): string {
 
 const todayDay = utcDay(TODAY.getFullYear(), TODAY.getMonth() + 1, TODAY.getDate());
 
-/** 按时间线分组的初始容器，条目数始终与 LANES 一致 */
+/** 按轴线分组的初始容器，条目数始终与 LANES 一致 */
 const byLane = <T>(make: () => T): Record<LaneId, T> =>
   Object.fromEntries(LANE_IDS.map((lane) => [lane, make()])) as Record<
     LaneId,
     T
   >;
 
-/** 时间线自身加上它的各级父时间线，用于把事件汇总到大时间线 */
-function laneChain(lane: LaneId): LaneId[] {
-  const chain = [lane];
-  let parent = laneParent(lane);
-  while (parent !== null) {
-    chain.push(parent);
-    parent = laneParent(parent);
+/**
+ * 轴线自身加上它的全部祖先：主父级与额外父级都沿各自父链向上。
+ * 共享的祖先只出现一次，用于事件范围与计数汇总。
+ */
+function laneAncestors(lane: LaneId): LaneId[] {
+  const chain: LaneId[] = [];
+  const seen = new Set<LaneId>();
+  const stack = [lane];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    chain.push(id);
+    stack.push(...laneParents(id));
   }
   return chain;
+}
+
+/**
+ * 主父级链上任一祖先被折叠：整条轴不显示；折叠自身仍保留轴线与气泡。
+ * 额外父级只表示归属，不影响轴线在另一棵子树里的可见性。
+ */
+function laneHidden(lane: LaneId): boolean {
+  let parent = laneParent(lane);
+  const seen = new Set<LaneId>();
+  while (parent !== null && !seen.has(parent)) {
+    if (folded[parent]) return true;
+    seen.add(parent);
+    parent = laneParent(parent);
+  }
+  return false;
+}
+
+/** 轴上的标签是否隐藏：轴本身不可见，或这条轴被折叠 */
+const laneLabelsHidden = (lane: LaneId): boolean =>
+  laneHidden(lane) || folded[lane] === true;
+
+/** 点事件落在它的全部父事件上；父级已在数据层去重、去环 */
+const eventLanes = (parents: string[] | undefined): LaneId[] =>
+  (parents ?? []).filter((id) => LANE_IDS.includes(id));
+
+/** 事件计入自身与各归属轴线的全部父级；多条归属共享的祖先只计一次 */
+function eventChains(event: AxisEvent): LaneId[] {
+  return [...new Set(event.lanes.flatMap(laneAncestors))];
 }
 
 interface AxisEvent {
   id: number;
   day: number;
   year: number;
-  lane: LaneId;
+  lanes: LaneId[];
   lvl: 1 | 2 | 3;
   startStamp: string;
   tag: string;
@@ -121,28 +193,28 @@ interface AxisEvent {
   desc: string;
 }
 
-const events: AxisEvent[] = LANES.flatMap((lane) =>
-  lane.events.map((event: TimelineEvent) => {
-    const start: Stamp = event.date
-      ? parseStamp(event.date)
-      : { day: utcDay(event.y, 7, 1), year: event.y, precision: "year" };
-
-    return {
+/** 点事件没有子事件与结束日期，直接显示为父轴上的标签 */
+const events: AxisEvent[] = POINT_EVENTS.flatMap((event) => {
+  if (!event.start) return [];
+  const start = parseStamp(event.start);
+  if (!start) return [];
+  return [
+    {
       id: 0,
       day: start.day,
       year: start.year,
-      lane: lane.id,
+      lanes: eventLanes(event.parents),
       lvl: event.lvl ?? 2,
       startStamp: stampText(start),
-      tag: event.tag,
+      tag: event.tag ?? "",
       title: event.title,
-      desc: event.desc,
-    };
-  }),
-).map((event, id) => ({ ...event, id }));
+      desc: event.desc ?? "",
+    },
+  ];
+}).map((event, id) => ({ ...event, id }));
 
 const eventDays = events.map((event) => event.day);
-/** 时间线自己声明的起止也算进数据范围：区间时间线可能没有事件 */
+/** 轴线自己声明的起止也算进数据范围：区间事件可能没有子事件 */
 const laneEdgeDays = LANES.flatMap((lane) => [
   lane.start ? parseLaneEdge(lane.start, "start") : null,
   lane.end ? parseLaneEdge(lane.end, "end") : null,
@@ -155,15 +227,16 @@ const DATA_MAX = Math.max(...eventDays, ...laneEdgeDays, todayDay);
 const SAFE_MIN = DATA_MIN - Math.round(YEAR_DAYS * 2500);
 const SAFE_MAX = DATA_MAX + Math.round(YEAR_DAYS * 2);
 
-/** 面板上的时间线：名称与起止都能就地修改，缺省沿用 dataset 里的配置 */
+/** 面板上的轴线：名称与起止都能就地修改，缺省沿用 dataset 里的配置 */
 const lanes = reactive(
   LANES.map((lane) => ({
     id: lane.id,
     label: lane.label,
     depth: lane.depth,
     color: laneColor(lane.id),
-    /** 有子时间线的是父轴，其余是叶子轴，轴线粗细据此区分 */
-    isParent: LANES.some((other) => laneParent(other.id) === lane.id),
+    /** 有子轴的是父轴，其余是叶子轴，轴线粗细据此区分 */
+    isParent: lane.isParent,
+    lvl: lane.lvl,
     start: lane.start ?? "",
     end: lane.end ?? "",
     tag: lane.tag ?? "",
@@ -173,17 +246,27 @@ const lanes = reactive(
 
 const laneConfig = (lane: LaneId) => lanes.find((item) => item.id === lane);
 
-/** 时间线的当前名称：优先取页面上改过的名字 */
+/** 折叠状态：折叠后保留轴线与气泡，隐藏自身标签与整棵子轴 */
+const folded = reactive<Record<LaneId, boolean>>(
+  Object.fromEntries(LANE_IDS.map((lane) => [lane, false])),
+);
+
+/** 实际绘制的轴线：被祖先折叠的整棵子树不渲染 */
+const visibleLanes = computed(() =>
+  lanes.filter((lane) => !laneHidden(lane.id)),
+);
+
+/** 轴线的当前名称：优先取页面上改过的名字 */
 const laneName = (lane: LaneId) =>
   laneConfig(lane)?.label ?? laneLabel(lane);
 
-/** 区间时间线：自带起止，本身就是一段区间，气泡上直接标出起止 */
+/** 区间事件：自带起止，本身就是一段区间，气泡上直接标出起止 */
 const isInterval = (lane: LaneId): boolean => {
   const conf = laneConfig(lane);
   return Boolean(conf?.start && conf.end);
 };
 
-/** 区间时间线气泡上的起止：只写年份时只显示年份，与事件标签同一套写法 */
+/** 区间事件气泡上的起止：只写年份时只显示年份，与事件标签同一套写法 */
 const laneStamp = (lane: LaneId): string => {
   const conf = laneConfig(lane);
   if (!conf?.start || !conf.end) return "";
@@ -195,59 +278,62 @@ const laneStamp = (lane: LaneId): string => {
   return a === b ? String(a) : `${a}–${b}`;
 };
 
-/** 解析时间线起止：只写年份时起点取年初、终点取年末 */
+/** 区间边界：只写年份时起点取年初、终点取年末；只写月份时终点取月末 */
 function parseLaneEdge(text: string, edge: "start" | "end"): number | null {
-  const match = /^(-?\d{1,5})(?:-(\d{1,2}))?(?:-(\d{1,2}))?$/.exec(text.trim());
-  if (!match) return null;
-  const year = Number(match[1]);
-  if (match[2] === undefined) {
-    return edge === "start" ? utcDay(year, 1, 1) : utcDay(year, 12, 31);
-  }
-  const month = clamp(Number(match[2]), 1, 12);
-  if (match[3] === undefined) {
+  const parts = parseDate(text);
+  if (!parts) return null;
+  if (parts.month === undefined) {
     return edge === "start"
-      ? utcDay(year, month, 1)
-      : utcDay(year, month + 1, 0);
+      ? utcDay(parts.year, 1, 1)
+      : utcDay(parts.year, 12, 31);
   }
-  return utcDay(year, month, clamp(Number(match[3]), 1, 31));
+  if (parts.day === undefined) {
+    return edge === "start"
+      ? utcDay(parts.year, parts.month, 1)
+      : utcDay(parts.year, parts.month + 1, 0);
+  }
+  return utcDay(parts.year, parts.month, parts.day);
 }
 
 /**
- * 每条时间线覆盖的日期范围：自身起止优先，其次取自身与子时间线的事件范围。
- * 区间时间线没有事件，起止就是它的全部内容。
+ * 每条轴线覆盖的日期范围：自身起止优先，其次取子事件范围。
+ * 区间事件没有子事件，起止就是它的全部内容。
  */
 const laneDefaults = computed<Record<LaneId, { from: number; to: number }>>(() => {
   const out = byLane(() => ({ from: DATA_MAX, to: DATA_MIN }));
   const seen: Record<LaneId, boolean> = byLane(() => false);
   for (const event of events) {
-    // 事件同时计入自身时间线与它的各级父时间线
-    for (const lane of laneChain(event.lane)) {
+    // 事件同时计入每条归属轴线及它们的各级父事件
+    for (const lane of eventChains(event)) {
       const range = out[lane];
       range.from = Math.min(range.from, event.day);
       range.to = Math.max(range.to, event.day);
       seen[lane] = true;
     }
   }
-  // 时间线自己声明的起止（区间时间线只有起止）同样计入自身与各级父级
+  // 轴线自己声明的起止（区间事件只有起止）同样计入自身与各级父级
   for (const lane of LANES) {
     const from = lane.start ? parseLaneEdge(lane.start, "start") : null;
     const to = lane.end ? parseLaneEdge(lane.end, "end") : null;
-    if (from === null && to === null) continue;
-    for (const id of laneChain(lane.id)) {
+    // 只有终点时按零长度区间处理，避免区段从数据末端一路铺到终点
+    const low = from ?? to;
+    const high = to ?? from;
+    if (low === null || high === null) continue;
+    for (const id of laneAncestors(lane.id)) {
       const range = out[id];
-      if (from !== null) range.from = Math.min(range.from, from);
-      if (to !== null) range.to = Math.max(range.to, to);
+      range.from = Math.min(range.from, low);
+      range.to = Math.max(range.to, high);
       seen[id] = true;
     }
   }
-  // 没有任何事件的时间线退回整段数据范围，至少能看出轴线位置
+  // 没有任何子事件的轴线退回整段数据范围，至少能看出轴线位置
   for (const lane of LANE_IDS) {
     if (!seen[lane]) out[lane] = { from: DATA_MIN, to: DATA_MAX };
   }
   return out;
 });
 
-/** 每条时间线实际展示的日期区段：手动起止优先，否则取自身事件范围 */
+/** 每条轴线实际展示的日期区段：手动起止优先，否则取自身与子事件范围 */
 const laneBounds = computed<Record<LaneId, { from: number; to: number }>>(() => {
   const out = byLane(() => ({ from: DATA_MIN, to: DATA_MAX }));
   for (const lane of lanes) {
@@ -264,7 +350,7 @@ const laneBounds = computed<Record<LaneId, { from: number; to: number }>>(() => 
   return out;
 });
 
-/** 事件是否落在时间线的起止范围内 */
+/** 事件是否落在轴线的起止范围内 */
 function inLane(lane: LaneId, event: AxisEvent): boolean {
   const { from, to } = laneBounds.value[lane];
   return event.day >= from && event.day <= to;
@@ -275,7 +361,7 @@ function commitInput(event: KeyboardEvent) {
   (event.target as HTMLInputElement | null)?.blur();
 }
 
-/** 改写时间线名称，清空时回落到 dataset 里的默认名称 */
+/** 改写轴线名称，清空时回落到 dataset 里的默认名称 */
 function renameLane(lane: LaneId, event: Event) {
   const input = event.target as HTMLInputElement;
   const conf = laneConfig(lane);
@@ -285,7 +371,7 @@ function renameLane(lane: LaneId, event: Event) {
   input.value = conf.label;
 }
 
-/** 改写时间线起止；无法解析时恢复原值 */
+/** 改写轴线起止；无法解析时恢复原值 */
 function setLaneEdge(lane: LaneId, edge: "start" | "end", event: Event) {
   const input = event.target as HTMLInputElement;
   const conf = laneConfig(lane);
@@ -303,7 +389,7 @@ function setLaneEdge(lane: LaneId, edge: "start" | "end", event: Event) {
 }
 
 const viewport = ref<HTMLElement | null>(null);
-/** 画布整体尺寸：所有时间线共用同一套纵向映射 */
+/** 画布整体尺寸：所有轴线共用同一套纵向映射 */
 const width = ref(1100);
 const height = ref(560);
 const center = ref(0);
@@ -312,46 +398,78 @@ const span = ref(1);
 const axisOffset = reactive<Record<LaneId, number>>(
   Object.fromEntries(LANE_IDS.map((lane) => [lane, 0])),
 );
-const selected = ref<number | null>(null);
+const selected = ref<string | null>(null);
 const hover = ref<{ y: number; day: number; lane: LaneId } | null>(null);
 const dragging = ref(false);
-/** 正在编辑起止的时间线：点开的标题气泡切换成可编辑的大气泡 */
+/** 正在编辑起止的轴线：点开的标题气泡切换成可编辑的大气泡 */
 const editingLane = ref<LaneId | null>(null);
 const query = ref("");
 const searchOpen = ref(false);
 const activeResult = ref(0);
 const searchWrap = ref<HTMLElement | null>(null);
 
-/** 画布右侧留给最右一条时间线标签的宽度 */
+/** 画布右侧留给最右一条轴线标签的宽度 */
 const LABEL_GUTTER = 190;
 /** 标签在相邻轴该高度没有标签时，可以借用的额外宽度 */
 const LABEL_BORROW = 130;
+/** 子轴相对主父级的默认横向缩进：层级越深越靠右 */
+const CHILD_INDENT = 120;
+/** 根轴左侧留给标题气泡的宽度 */
+const ROOT_BUBBLE_ROOM = 130;
+/** 根轴子树右侧至少留给事件标签的宽度 */
+const ROOT_LABEL_ROOM = 180;
+
+/** 主父级子树的最大深度，用来给每个根事件预留横向空间 */
+function primaryDepth(root: LaneId): number {
+  let max = 0;
+  const walk = (id: LaneId, depth: number) => {
+    max = Math.max(max, depth);
+    for (const lane of LANES) {
+      if (laneParent(lane.id) === id) walk(lane.id, depth + 1);
+    }
+  };
+  walk(root, 0);
+  return max;
+}
 
 /**
- * 根轴默认位置：顶层时间线在可用宽度内均匀铺开。
- * 子轴的初始偏移为 0，与父轴同列，之后可以单独拖开。
+ * 根轴默认位置：按各自子树的横向宽度预留空间，内容放不下时从左边距开始，
+ * 其余部分交给画布平移，避免相邻根轴的标题压到上一棵子树的标签。
  */
 function defaultRoots(): Record<LaneId, number> {
   const roots = LANE_IDS.filter((lane) => laneParent(lane) === null);
-  const usable = Math.max(1, width.value - LABEL_GUTTER);
-  const step = usable / Math.max(1, roots.length);
-  return Object.fromEntries(
-    roots.map((lane, index) => [lane, step * (index + 0.5)]),
-  );
+  const margin = Math.min(120, Math.max(40, width.value * 0.04));
+  const bands = roots.map((root) => ({
+    root,
+    width:
+      primaryDepth(root) * CHILD_INDENT +
+      ROOT_BUBBLE_ROOM +
+      ROOT_LABEL_ROOM,
+  }));
+  const total = bands.reduce((sum, band) => sum + band.width, 0);
+  const usable = Math.max(1, width.value - margin * 2);
+  let cursor = margin + Math.max(0, (usable - total) / 2);
+  const out: Record<LaneId, number> = {};
+  for (const band of bands) {
+    out[band.root] = cursor + ROOT_BUBBLE_ROOM;
+    cursor += band.width;
+  }
+  return out;
 }
 
-/** 每条轴的初始偏移：根轴取铺开位置，子轴相对父轴为 0 */
+/** 每条轴的初始偏移：根轴取铺开位置，子轴逐级向右缩进 */
 const offsetDefault = (lane: LaneId): number =>
   laneParent(lane) === null
     ? (defaultRoots()[lane] ?? width.value / 2)
-    : 0;
+    : CHILD_INDENT;
 
 /** 画布整体的横向平移：拖动空白处时整棵轴线树一起左右移动 */
 const panX = ref(0);
 
 /**
- * 轴线的画布横坐标：根轴取画布平移量加自己的偏移，子轴沿父级链累加。
- * LANES 是深度优先的先序序列，父轴总排在子轴之前，可以一趟算完。
+ * 轴线的画布横坐标：根轴取画布平移量加自己的偏移，子轴沿主父级链累加。
+ * 额外父级只表示归属关系，不参与布局；LANES 是深度优先的先序序列，
+ * 主父级总排在子级之前，可以一趟算完。
  */
 const axisAbs = computed<Record<LaneId, number>>(() => {
   const out: Record<LaneId, number> = {};
@@ -388,7 +506,7 @@ const plotHeight = computed(() =>
   Math.max(1, plotArea.value - plotPad.value * 2),
 );
 
-/** 纵向映射在整块画布里统一进行，所有时间线共用；历史在上、今天在下 */
+/** 纵向映射在整块画布里统一进行，所有轴线共用；历史在上、今天在下 */
 const yOfDay = (day: number) =>
   plotPad.value +
   ((day - center.value + span.value / 2) / span.value) * plotHeight.value;
@@ -430,8 +548,8 @@ function clampView() {
 }
 
 /**
- * 一条轴连同它整棵子树的相对偏移范围：拖父轴时以整个子树为边界，
- * 子轴的偏移保持原样，不会被边界悄悄改写。
+ * 一条轴连同它整棵布局子树（沿主父级）的相对偏移范围：拖父轴时以整个子树为边界，
+ * 子轴的偏移保持原样，不会被边界悄悄改写。额外父级不参与布局。
  */
 function subtreeSpan(lane: LaneId, base = 0): { min: number; max: number } {
   let min = base;
@@ -471,9 +589,10 @@ function fitAll() {
   const high = DATA_MAX;
   span.value = Math.max(minSpan, high - low);
   center.value = (low + high) / 2;
-  // 全览同时把所有轴线放回初始偏移：根轴铺开，子轴回到父轴上
+  // 全览同时把所有轴线放回初始偏移：根轴铺开，子轴逐级向右缩进
   panX.value = 0;
   for (const lane of LANE_IDS) axisOffset[lane] = offsetDefault(lane);
+  clampPan();
   selected.value = null;
   clampView();
 }
@@ -491,7 +610,7 @@ function standardView() {
   clampView();
 }
 
-/** 时间线自身区段在当前分布下的跨度，用来判断它是否已经铺满画布 */
+/** 轴线自身区段在当前分布下的跨度，用来判断它是否已经铺满画布 */
 function laneSpan(lane: LaneId): number {
   const { from, to } = laneBounds.value[lane];
   return Math.abs(to - from);
@@ -500,7 +619,7 @@ function laneSpan(lane: LaneId): number {
 /** 全览判定留出的像素容差：区段铺满画布后差几像素也算已到全览 */
 const LANE_FIT_SLACK = 4;
 
-/** 这条时间线是否已经放大到全览：它的区段已经铺满画布高度 */
+/** 这条轴线是否已经放大到全览：它的区段已经铺满画布高度 */
 const laneFitted = (lane: LaneId): boolean =>
   (laneSpan(lane) / span.value) * plotHeight.value >=
   plotHeight.value - LANE_FIT_SLACK;
@@ -515,26 +634,27 @@ function fitLane(lane: LaneId) {
 
 /**
  * 双击轴段逐级放大：子轴默认与父轴同列、热区互相重叠，
- * 因此先放大命中的最外层时间线，它已经铺满画布时才落到下一层子轴。
+ * 因此先放大命中的最外层轴线，它已经铺满画布时才落到下一层子轴。
  */
 function onCanvasDblClick(event: MouseEvent) {
   const target = event.target as HTMLElement | null;
   if (target?.closest("button, a, input, label, .lane-node")) {
     return;
   }
-  // LANES 是先序序列，父轴总排在子轴之前
-  const hits = LANES.map((item) => item.id).filter((id) =>
-    inAxisBand(id, event.clientX, event.clientY),
+  // LANES 是先序序列，父轴总排在子轴之前；被折叠的轴不参与命中
+  const hits = LANES.map((item) => item.id).filter(
+    (id) =>
+      !laneHidden(id) && inAxisBand(id, event.clientX, event.clientY),
   );
   if (hits.length === 0) return;
   // 父轴区段包含子轴，命中列表的跨度天然由大到小：
-  // 先放大还没到全览的最外层时间线，父轴已经铺满时才落到下一层子轴；
+  // 先放大还没到全览的最外层轴线，父轴已经铺满时才落到下一层子轴；
   // 命中的轴都已铺满时停在最深的子轴，重复双击不再改变视野
   const next = hits.find((id) => !laneFitted(id)) ?? hits[hits.length - 1];
   fitLane(next);
 }
 
-/** 指针落在哪条时间线上：优先看最近的 data-lane 容器，落在间隙时按位置就近归属 */
+/** 指针落在哪条轴线上：优先看最近的 data-lane 容器，落在间隙时按位置就近归属 */
 function laneAt(
   target: EventTarget | null,
   clientX?: number,
@@ -542,13 +662,18 @@ function laneAt(
 ): LaneId {
   const el = target as HTMLElement | null;
   const marked = el?.closest<HTMLElement>("[data-lane]")?.dataset.lane;
-  if (marked !== undefined && LANE_IDS.includes(marked)) return marked;
-  if (clientX === undefined) return LANE_IDS[0];
-  // 落在空白处时归属到横向最近的轴线
+  if (marked !== undefined && LANE_IDS.includes(marked) && !laneHidden(marked)) {
+    return marked;
+  }
+  const visible = LANE_IDS.filter((id) => !laneHidden(id));
+  if (clientX === undefined) return visible[0] ?? LANE_IDS[0];
+  // 落在空白处时归属到横向最近的可见轴线
   const rect = viewport.value?.getBoundingClientRect();
   const x = clientX - (rect?.left ?? 0);
-  return LANE_IDS.reduce((best, lane) =>
-    Math.abs(axisAt(lane) - x) < Math.abs(axisAt(best) - x) ? lane : best,
+  return visible.reduce(
+    (best, lane) =>
+      Math.abs(axisAt(lane) - x) < Math.abs(axisAt(best) - x) ? lane : best,
+    visible[0] ?? LANE_IDS[0],
   );
 }
 
@@ -662,7 +787,7 @@ function onPointerDown(event: PointerEvent) {
   moved = false;
   const target = event.target as HTMLElement | null;
   if (target?.closest("button, a, input, label, .lane-node")) return;
-  // 指针落在哪条时间线上，就只拖动那条线的轴线
+  // 指针落在哪条轴线上，就只拖动那条线的轴线
   const lane = laneAt(target, event.clientX, event.clientY);
 
   selected.value = null;
@@ -686,9 +811,9 @@ function onPointerDown(event: PointerEvent) {
   window.addEventListener("pointercancel", onPointerUp);
 }
 
-function pick(id: number) {
+function pick(key: string) {
   if (moved) return;
-  selected.value = selected.value === id ? null : id;
+  selected.value = selected.value === key ? null : key;
 }
 
 /**
@@ -732,6 +857,13 @@ function closeCard() {
   selected.value = null;
 }
 
+/** 点击轴起点的圆点：收起或展开这条轴及其子事件 */
+function toggleFold(lane: LaneId) {
+  folded[lane] = !folded[lane];
+  if (folded[lane] && editingLane.value === lane) editingLane.value = null;
+  selected.value = null;
+}
+
 function onKeydown(event: KeyboardEvent) {
   if (event.key !== "Escape") return;
   // Esc 先收起展开的起止编辑，再收起事件卡片
@@ -750,7 +882,7 @@ function onGlobalPointerDown(event: PointerEvent) {
   searchOpen.value = false;
 }
 
-let lastSelected: number | null = null;
+let lastSelected: string | null = null;
 let fromSearch = false;
 watch(selected, async (id) => {
   const previous = lastSelected;
@@ -875,18 +1007,32 @@ const ticks = computed<Tick[]>(() => {
 });
 
 interface Placed extends AxisEvent {
+  /** 选中状态与 DOM key：同一个事件可能在多条轴线上各有一个实例 */
+  key: string;
+  lane: LaneId;
   anchor: number;
   labelTop: number;
 }
+
+/** 同一个事件在每条轴线上各有一个实例，选中时只展开所在实例的卡片 */
+const placementKey = (eventId: number, lane: LaneId): string =>
+  `event-${eventId}-${LANE_IDS.indexOf(lane)}`;
 
 const placed = computed<Record<LaneId, Placed[]>>(() => {
   const result = byLane<Placed[]>(() => []);
 
   for (const lane of LANE_IDS) {
+    // 折叠轴上的标签与整棵隐藏子树都不绘制
+    if (laneLabelsHidden(lane)) continue;
     // 任何缩放都纳入全部事件，是否显示只由标签遮挡筛选决定
     const list = events
-      .filter((event) => event.lane === lane && inLane(lane, event))
-      .map((event) => ({ ...event, anchor: yOfDay(event.day) }))
+      .filter((event) => event.lanes.includes(lane) && inLane(lane, event))
+      .map((event) => ({
+        ...event,
+        key: placementKey(event.id, lane),
+        lane,
+        anchor: yOfDay(event.day),
+      }))
       // 滚出画布的标签由列的 overflow 裁掉，不提前卸载
       .sort((a, b) => a.anchor - b.anchor);
 
@@ -900,7 +1046,7 @@ const placed = computed<Record<LaneId, Placed[]>>(() => {
 
     result[lane] = list
       // 选中的事件始终保留，卡片不因遮挡筛选而消失
-      .filter((event, index) => keep[index] || event.id === selected.value)
+      .filter((event, index) => keep[index] || event.key === selected.value)
       .map((event) => ({
         ...event,
         labelTop: event.anchor - LABEL_HEIGHT[event.lvl] / 2,
@@ -929,35 +1075,67 @@ const links = computed<Record<LaneId, { id: number; y: number; x1: number; x2: n
   },
 );
 
-/** 统一绘图区里的连线：所有时间线的坐标已经落在同一套画布坐标系 */
+/** 统一绘图区里的连线：所有轴线的坐标已经落在同一套画布坐标系 */
 const allLinks = computed(() =>
   LANE_IDS.flatMap((lane) =>
     links.value[lane].map((link) => ({ ...link, lane })),
   ),
 );
 
-/** 父轴到子轴的横向连接：从父轴起点画到子轴起点，标出包含关系 */
+/** 父轴到子轴的横向连接：每条归属边都画一条，标出包含关系 */
+/**
+ * 分支线的子轴端：子轴有可见气泡时停在气泡左缘，由气泡接回轴线；
+ * 没有可见气泡或正在编辑时直达轴线。所有事件共用这套逻辑。
+ */
+function branchEndX(lane: LaneId): number {
+  const x = axisAt(lane);
+  if (editingLane.value === lane || !nodeVisible.value[lane]) return x;
+  return x - AXIS_GAP - nodeWidth(lane);
+}
+
 const branches = computed(() => {
-  const out: { id: string; x1: number; x2: number; y: number }[] = [];
+  const out: {
+    id: string;
+    lane: LaneId;
+    x1: number;
+    x2: number;
+    y: number;
+  }[] = [];
   for (const lane of LANES) {
-    const parent = laneParent(lane.id);
-    if (parent === null) continue;
-    out.push({
-      id: lane.id,
-      x1: axisAt(parent),
-      x2: axisAt(lane.id),
-      y: clipYValue(yOfDay(laneBounds.value[lane.id].from)),
-    });
+    if (laneHidden(lane.id)) continue;
+    for (const parent of laneParents(lane.id)) {
+      out.push({
+        id: `${parent}->${lane.id}`,
+        lane: lane.id,
+        x1: axisAt(parent),
+        x2: branchEndX(lane.id),
+        y: clipYValue(nodeAnchorY(lane.id)),
+      });
+    }
   }
   return out;
 });
 
-/** 每条时间线的事件总数：父时间线把子时间线的事件一并计入 */
+/**
+ * 分支起点圆点：与事件标签共用同一种圆点样式；
+ * 子端由气泡或折叠圆点承担，不再额外画小圆点。
+ */
+const branchJoints = computed(() =>
+  branches.value.map((branch) => ({
+    id: `${branch.id}-from`,
+    lane: branch.lane,
+    lvl: laneConfig(branch.lane)?.lvl ?? 2,
+    x: branch.x1,
+    y: branch.y,
+  })),
+);
+
+/** 每条轴线的事件总数：父事件把子事件一并计入 */
 const totals = computed<Record<LaneId, number>>(() => {
   const out = byLane(() => 0);
   for (const event of events) {
-    if (!inLane(event.lane, event)) continue;
-    for (const lane of laneChain(event.lane)) out[lane] += 1;
+    const visible = event.lanes.filter((lane) => inLane(lane, event));
+    for (const lane of new Set(visible.flatMap(laneAncestors))) out[lane] += 1;
   }
   return out;
 });
@@ -1014,14 +1192,15 @@ const nodeRight = (lane: LaneId): number => axisAt(lane) - NODE_OFFSET;
 /** 左侧相邻轴线的横坐标，没有则取画布左缘 */
 function prevAxisX(lane: LaneId): number {
   const x = axisAt(lane);
-  const prev = LANE_IDS.map((id) => axisAt(id))
+  const prev = LANE_IDS.filter((id) => !laneHidden(id))
+    .map((id) => axisAt(id))
     .filter((value) => value < x - 1)
     .sort((a, b) => b - a)[0];
   return prev ?? 0;
 }
 
 /**
- * 气泡的锚点：普通时间线骑在起始端上；区间时间线骑在区间中央，
+ * 气泡的锚点：普通轴线骑在起始端上；区间事件骑在区间中央，
  * 名字因此落在它那段区间的中间，读作「父轴上被标出的那一段」。
  */
 const nodeAnchorY = (lane: LaneId): number => {
@@ -1038,6 +1217,7 @@ const nodeVisible = computed<Record<LaneId, boolean>>(() => {
   const out: Record<LaneId, boolean> = {};
   const columns = new Map<number, LaneId[]>();
   for (const { id } of LANES) {
+    if (laneHidden(id)) continue;
     const x = Math.round(axisAt(id));
     columns.set(x, [...(columns.get(x) ?? []), id]);
   }
@@ -1068,12 +1248,13 @@ const nodeRightX = (lane: LaneId): number => nodeRight(lane);
 
 /** 气泡可用的横向空间：从本轴向左一直用到相邻轴线或画布边缘 */
 function nodeRoom(lane: LaneId): number {
-  return axisAt(lane) - prevAxisX(lane) - AXIS_GAP - 4;
+  // 末尾 12px 留给上一条轴起点的折叠圆点，避免气泡贴住圆点
+  return axisAt(lane) - prevAxisX(lane) - AXIS_GAP - 12;
 }
 
 /**
  * 标题气泡垂直居中骑在起始端上，宽度不越过左侧相邻轴线：
- * 每条时间线各占一列，气泡因此不会压到别的时间线上。
+ * 每条轴线各占一列，气泡因此不会压到别的轴线上。
  */
 function nodeStyle(lane: LaneId): Record<string, string> {
   // 展开态是编辑面板，要放下起止输入与说明：轴线左侧放不下就改到右侧，
@@ -1103,7 +1284,7 @@ function nodeStyle(lane: LaneId): Record<string, string> {
 
 /** 标题气泡与轴线的连接线：与事件标签的连线同一种画法，展开态改到轴线右侧 */
 const nodeLinks = computed(() =>
-  LANES.map(({ id }) => {
+  LANES.filter(({ id }) => !laneHidden(id)).map(({ id }) => {
     const open = editingLane.value === id && nodeRoom(id) < NODE_OPEN_WIDTH;
     const x = axisAt(id);
     return {
@@ -1116,7 +1297,7 @@ const nodeLinks = computed(() =>
   }),
 );
 
-/** 轴线热区的纵向范围：与轴线等长，只覆盖这条时间线的起止区段 */
+/** 轴线热区的纵向范围：与轴线等长，只覆盖这条轴线的起止区段 */
 function axisBand(lane: LaneId): { top: number; height: number } {
   const { from, to } = laneBounds.value[lane];
   const a = yOfDay(from);
@@ -1141,7 +1322,7 @@ function inAxisBand(lane: LaneId, clientX: number, clientY: number): boolean {
   );
 }
 
-/** 轴线只画在时间线的起止范围内，两端实心结束 */
+/** 轴线只画在轴线的起止范围内，两端实心结束 */
 function spineStyle(lane: LaneId) {
   const { from, to } = laneBounds.value[lane];
   const { top, height } = clipY(yOfDay(from), yOfDay(to));
@@ -1162,10 +1343,19 @@ function bandStyle(lane: LaneId) {
   };
 }
 
+/** 折叠圆点：骑在事件锚点上（区间取中央），点击收起或展开这条轴及其子事件 */
+function foldStyle(lane: LaneId) {
+  return {
+    left: `${axisAt(lane)}px`,
+    top: `${nodeCenterY(lane)}px`,
+  };
+}
+
 /** 右侧相邻轴线的横坐标，没有则取画布边缘 */
 function nextAxisX(lane: LaneId): number {
   const x = axisAt(lane);
-  const next = LANE_IDS.map((id) => axisAt(id))
+  const next = LANE_IDS.filter((id) => !laneHidden(id))
+    .map((id) => axisAt(id))
     .filter((value) => value > x + 1)
     .sort((a, b) => a - b)[0];
   return next ?? width.value;
@@ -1183,7 +1373,9 @@ function labelRoom(lane: LaneId): number {
 function labelWidth(event: Placed): number {
   const base = labelRoom(event.lane);
   const next = nextAxisX(event.lane);
-  const nextLane = LANE_IDS.find((id) => Math.abs(axisAt(id) - next) < 1);
+  const nextLane = LANE_IDS.find(
+    (id) => !laneHidden(id) && Math.abs(axisAt(id) - next) < 1,
+  );
   if (nextLane === undefined) return base;
 
   const blocked = placed.value[nextLane].some(
@@ -1198,13 +1390,14 @@ function labelWidth(event: Placed): number {
 /** 标签与卡片都只写书写粒度内的日期，不补月份与日 */
 const labelStamp = (event: AxisEvent) => event.startStamp;
 
-/** 搜索结果：事件与区间时间线都能被搜到，区间时间线定位到它自己的起止 */
+/** 搜索结果：点事件与占轴事件都能被搜到，占轴事件定位到它自己的区段 */
 interface SearchHit {
   key: string;
   day: number;
   stamp: string;
   title: string;
   lane: LaneId;
+  lanes: LaneId[];
   event?: AxisEvent;
 }
 
@@ -1212,29 +1405,34 @@ const results = computed<SearchHit[]>(() => {
   const q = query.value.trim().toLowerCase();
   if (!q) return [];
   const hits: SearchHit[] = events
-    // 已被时间线起止裁掉的事件搜不到，避免定位到一个不会出现的气泡
-    .filter((event) => inLane(event.lane, event))
-    .filter((event) =>
-      [
-        event.title,
-        event.tag,
-        event.desc,
-        laneName(event.lane),
-        labelStamp(event),
-      ].some((field) => field.toLowerCase().includes(q)),
-    )
     .map((event) => ({
+      event,
+      // 已被轴线起止裁掉的实例搜不到，避免定位到一个不会出现的气泡
+      lanes: event.lanes.filter((lane) => inLane(lane, event)),
+    }))
+    .filter(
+      ({ event, lanes }) =>
+        lanes.length > 0 &&
+        [
+          event.title,
+          event.tag,
+          event.desc,
+          labelStamp(event),
+          ...lanes.map(laneName),
+        ].some((field) => field.toLowerCase().includes(q)),
+    )
+    .map(({ event, lanes }) => ({
       key: `event-${event.id}`,
       day: event.day,
       stamp: labelStamp(event),
       title: event.title,
-      lane: event.lane,
+      lane: lanes[0],
+      lanes,
       event,
     }));
 
-  // 区间时间线本身就是一段区间，按名称、起止与说明参与搜索
+  // 占轴的事件按名称、起止与说明参与搜索；定位后铺满它自己的区段
   for (const lane of lanes) {
-    if (!isInterval(lane.id)) continue;
     const { from } = laneBounds.value[lane.id];
     if (
       ![lane.label, lane.tag, lane.desc, laneStamp(lane.id)].some((field) =>
@@ -1249,6 +1447,7 @@ const results = computed<SearchHit[]>(() => {
       stamp: laneStamp(lane.id),
       title: lane.label,
       lane: lane.id,
+      lanes: [lane.id],
     });
   }
 
@@ -1294,14 +1493,21 @@ function onSearchKeydown(event: KeyboardEvent) {
 /** 定位时收窄到的视野（年），0 表示保持当前跨度 */
 const LOCATE_SPAN_YEARS: Record<1 | 2 | 3, number> = { 1: 0, 2: 120, 3: 30 };
 
-/** 定位到搜索结果：事件居中并展开卡片，区间时间线铺满它自己的起止 */
+/** 定位前展开命中的轴及其全部祖先，避免定位到被折叠的内容 */
+function expandLane(lane: LaneId) {
+  for (const id of laneAncestors(lane)) folded[id] = false;
+}
+
+/** 定位到搜索结果：点事件居中并展开卡片，占轴事件铺满它自己的区段 */
 function locate(hit: SearchHit) {
   searchOpen.value = false;
   if (!hit.event) {
+    expandLane(hit.lane);
     fitLane(hit.lane);
     editingLane.value = hit.lane;
     return;
   }
+  for (const lane of hit.lanes) expandLane(lane);
   const event = hit.event;
   const target = YEAR_DAYS * LOCATE_SPAN_YEARS[event.lvl];
   if (target > 0 && visibleDays.value > target) {
@@ -1309,7 +1515,7 @@ function locate(hit: SearchHit) {
   }
   centerOn(event.day);
   fromSearch = true;
-  selected.value = event.id;
+  selected.value = placementKey(event.id, hit.lane);
 }
 
 /** 卡片取代气泡出现在同一位置：排在轴线外侧，并保证整体留在画布内 */
@@ -1407,12 +1613,14 @@ function syncSize() {
     );
   width.value = Math.max(320, el.clientWidth);
   height.value = Math.max(120, el.clientHeight);
-  // 尺寸变化后轴线仍停在初始位置时，跟着新的画布宽度重新对齐
+  // 尺寸变化后轴线仍停在初始位置时，跟着新的画布宽度重新对齐；
+  // 默认布局允许内容超出画布，超出的部分靠画布平移查看
   if (wasDefault) {
     panX.value = 0;
     for (const lane of LANE_IDS) axisOffset[lane] = offsetDefault(lane);
+  } else {
+    for (const lane of LANE_IDS) clampAxis(lane);
   }
-  for (const lane of LANE_IDS) clampAxis(lane);
   clampPan();
 }
 
@@ -1464,7 +1672,7 @@ onBeforeUnmount(() => {
             v-for="branch in branches"
             :key="`branch-${branch.id}`"
             class="axis__branch"
-            :style="{ stroke: laneColor(branch.id) }"
+            :style="{ stroke: laneColor(branch.lane) }"
             :x1="branch.x1"
             :x2="branch.x2"
             :y1="branch.y"
@@ -1492,11 +1700,23 @@ onBeforeUnmount(() => {
           ></line>
         </svg>
 
+        <span
+          v-for="joint in branchJoints"
+          :key="`joint-${joint.id}`"
+          class="axis-event__dot axis__joint"
+          :class="{ 'is-l1': joint.lvl === 1 }"
+          :style="{
+            left: `${joint.x}px`,
+            top: `${joint.y}px`,
+            '--lane': laneColor(joint.lane),
+          }"
+        ></span>
+
         <div class="axis__today" :style="{ top: `${todayY}px` }">
           <span>今天</span>
         </div>
 
-        <template v-for="lane in lanes" :key="lane.id">
+        <template v-for="lane in visibleLanes" :key="lane.id">
           <div
             class="lane-group"
             :class="[
@@ -1507,6 +1727,26 @@ onBeforeUnmount(() => {
             :data-lane="lane.id"
           >
             <div class="axis__spine" :style="spineStyle(lane.id)"></div>
+
+            <button
+              class="axis__fold"
+              :class="{ 'is-folded': folded[lane.id] }"
+              :style="foldStyle(lane.id)"
+              type="button"
+              :aria-expanded="!folded[lane.id]"
+              :aria-label="
+                folded[lane.id]
+                  ? `展开 ${lane.label} 及其子事件`
+                  : `收起 ${lane.label} 及其子事件`
+              "
+              :title="
+                folded[lane.id]
+                  ? '展开这条轴及其子事件'
+                  : '收起这条轴及其子事件'
+              "
+              @pointerdown.stop
+              @click.stop="toggleFold(lane.id)"
+            ></button>
 
             <div
               v-if="editingLane === lane.id || nodeVisible[lane.id] !== false"
@@ -1538,7 +1778,7 @@ onBeforeUnmount(() => {
                   <input
                     class="lane-node__name-input"
                     :value="lane.label"
-                    aria-label="时间线名称"
+                    aria-label="事件名称"
                     spellcheck="false"
                     @change="renameLane(lane.id, $event)"
                     @keydown.enter.prevent="commitInput"
@@ -1560,8 +1800,8 @@ onBeforeUnmount(() => {
                     class="lane-node__edge"
                     :value="lane.start"
                     placeholder="起"
-                    title="起点，可写 YYYY、YYYY-MM 或 YYYY-MM-DD；留空取该线最早事件"
-                    aria-label="时间线起点"
+                    title="起点，可写 YYYY、YYYY-MM 或 YYYY-MM-DD；留空取最早子事件"
+                    aria-label="事件起点"
                     spellcheck="false"
                     @change="setLaneEdge(lane.id, 'start', $event)"
                     @keydown.enter.prevent="commitInput"
@@ -1572,8 +1812,8 @@ onBeforeUnmount(() => {
                     class="lane-node__edge"
                     :value="lane.end"
                     placeholder="止"
-                    title="终点，可写 YYYY、YYYY-MM 或 YYYY-MM-DD；留空取该线最晚事件"
-                    aria-label="时间线终点"
+                    title="终点，可写 YYYY、YYYY-MM 或 YYYY-MM-DD；留空取最晚子事件"
+                    aria-label="事件终点"
                     spellcheck="false"
                     @change="setLaneEdge(lane.id, 'end', $event)"
                     @keydown.enter.prevent="commitInput"
@@ -1587,17 +1827,17 @@ onBeforeUnmount(() => {
               </template>
             </div>
 
-            <template v-for="event in placed[lane.id]" :key="event.id">
+            <template v-for="event in placed[lane.id]" :key="event.key">
               <span
                 class="axis-event__dot"
                 :class="{ 'is-l1': event.lvl === 1 }"
                 :style="{ left: `${axisAt(lane.id)}px`, top: `${clipYValue(event.anchor)}px` }"
               ></span>
               <div
-                v-if="selected === event.id"
+                v-if="selected === event.key"
                 class="axis-event__card"
                 role="group"
-                :aria-labelledby="`event-title-${event.id}`"
+                :aria-labelledby="`event-title-${event.key}`"
                 :style="cardStyle(event)"
                 @pointerdown.stop
                 @wheel.stop
@@ -1614,7 +1854,7 @@ onBeforeUnmount(() => {
                   <b>{{ labelStamp(event) }}</b> · {{ lane.label }} ·
                   {{ event.tag }} · L{{ event.lvl }}
                 </p>
-                <h3 :id="`event-title-${event.id}`" class="axis-event__title">
+                <h3 :id="`event-title-${event.key}`" class="axis-event__title">
                   {{ event.title }}
                 </h3>
                 <p class="axis-event__desc">{{ event.desc }}</p>
@@ -1625,9 +1865,9 @@ onBeforeUnmount(() => {
                 :class="{ 'is-l1': event.lvl === 1 }"
                 :style="labelStyle(event)"
                 type="button"
-                :data-event="event.id"
+                :data-event="event.key"
                 :title="`${labelStamp(event)} ${event.title}`"
-                @click.stop="pick(event.id)"
+                @click.stop="pick(event.key)"
               >
                 <b>{{ labelStamp(event) }}</b><span>{{ event.title }}</span>
               </button>
@@ -1636,7 +1876,7 @@ onBeforeUnmount(() => {
             <div
               class="axis__band"
               :style="bandStyle(lane.id)"
-              title="滚轮缩放，双击放大到这条时间线的全览"
+              title="滚轮缩放，双击放大到这条轴线的全览"
               @wheel.prevent.stop="onAxisWheel"
               @pointermove="onAxisMove"
               @pointerleave="clearHover"
@@ -1701,7 +1941,9 @@ onBeforeUnmount(() => {
             >
               <b>{{ item.stamp }}</b>
               <span class="search__title">{{ item.title }}</span>
-              <span class="search__lane">{{ laneName(item.lane) }}</span>
+              <span class="search__lane">{{
+                item.lanes.map((id) => laneName(id)).join(" · ")
+              }}</span>
             </button>
           </li>
           <li v-if="shownResults.length === 0" class="search__empty">
