@@ -154,7 +154,7 @@ function laneAncestors(lane: LaneId): LaneId[] {
 }
 
 /**
- * 主父级链上任一祖先被折叠：整条轴不显示；折叠自身仍保留轴线与气泡。
+ * 主父级链上任一祖先被折叠：整条轴不显示；折叠自身收起轴线，只保留气泡。
  * 额外父级只表示归属，不影响轴线在另一棵子树里的可见性。
  */
 function laneHidden(lane: LaneId): boolean {
@@ -246,7 +246,7 @@ const lanes = reactive(
 
 const laneConfig = (lane: LaneId) => lanes.find((item) => item.id === lane);
 
-/** 折叠状态：折叠后保留轴线与气泡，隐藏自身标签与整棵子轴 */
+/** 折叠状态：折叠后隐藏自身轴线、标签与整棵子轴，只保留气泡 */
 const folded = reactive<Record<LaneId, boolean>>(
   Object.fromEntries(LANE_IDS.map((lane) => [lane, false])),
 );
@@ -1284,7 +1284,7 @@ function nodeStyle(lane: LaneId): Record<string, string> {
 
 /** 标题气泡与轴线的连接线：与事件标签的连线同一种画法，展开态改到轴线右侧 */
 const nodeLinks = computed(() =>
-  LANES.filter(({ id }) => !laneHidden(id)).map(({ id }) => {
+  LANES.filter(({ id }) => !laneHidden(id) && !folded[id]).map(({ id }) => {
     const open = editingLane.value === id && nodeRoom(id) < NODE_OPEN_WIDTH;
     const x = axisAt(id);
     return {
@@ -1309,8 +1309,9 @@ function axisBand(lane: LaneId): { top: number; height: number } {
   return clipY(top, top + height);
 }
 
-/** 指针是否落在某条轴线的热区内：横向贴轴、纵向落在轴段上 */
+/** 指针是否落在某条轴线的热区内：横向贴轴、纵向落在轴段上；折叠的轴没有热区 */
 function inAxisBand(lane: LaneId, clientX: number, clientY: number): boolean {
+  if (folded[lane]) return false;
   const rect = viewport.value?.getBoundingClientRect();
   if (!rect) return false;
   const { top, height } = axisBand(lane);
@@ -1726,7 +1727,11 @@ onBeforeUnmount(() => {
             :style="{ '--lane': lane.color }"
             :data-lane="lane.id"
           >
-            <div class="axis__spine" :style="spineStyle(lane.id)"></div>
+            <div
+              v-if="!folded[lane.id]"
+              class="axis__spine"
+              :style="spineStyle(lane.id)"
+            ></div>
 
             <button
               class="axis__fold"
@@ -1874,6 +1879,7 @@ onBeforeUnmount(() => {
             </template>
 
             <div
+              v-if="!folded[lane.id]"
               class="axis__band"
               :style="bandStyle(lane.id)"
               title="滚轮缩放，双击放大到这条轴线的全览"

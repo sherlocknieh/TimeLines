@@ -642,18 +642,27 @@ body {
   transform: translate(-50%, -50%);
   box-shadow: 0 0 0 3px rgb(var(--surface-rgb) / 0.95);
   font: inherit;
-  line-height: 1;
   cursor: pointer;
 }
+/* 横竖两笔用背景画出来，不依赖字形基线，任意字体下都精确居中 */
+.axis__fold::before,
 .axis__fold::after {
-  content: "−";
+  content: "";
   position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  font-size: 11px;
+  top: 50%;
+  left: 50%;
+  border-radius: 1px;
+  background: currentColor;
+  transform: translate(-50%, -50%);
 }
-.axis__fold.is-folded::after { content: "+"; }
+.axis__fold::after { width: 7px; height: 1.5px; }
+.axis__fold::before {
+  width: 1.5px;
+  height: 7px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.axis__fold.is-folded::before { opacity: 1; }
 .axis__fold:hover { background: rgb(var(--gold-rgb) / 0.14); }
 .axis__fold:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 
